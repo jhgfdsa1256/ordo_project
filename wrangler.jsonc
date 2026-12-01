@@ -7,6 +7,8 @@
   "main": "src/worker.js",
   "compatibility_date": "2025-09-01",
   "keep_vars": true,
+  // 같은 사진 요청은 캐시에서 응답해 D1 조회를 줄입니다. (저장 대상은 src/worker.js 에서 정합니다)
+  "cache": { "enabled": true },
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

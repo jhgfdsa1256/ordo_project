@@ -125,6 +125,11 @@ async function albumImages(env, albumId) {
   const r = await env.DB.prepare(`SELECT id, ext, size, w, h, orig_name, orig_size, quality, skey FROM images WHERE album_id = ? ORDER BY pos, created`).bind(albumId).all();
   return r.results || [];
 }
+// 앨범 사진 번호(pos)를 1, 2, 3… 으로 다시 매깁니다. 번호가 바뀌는 사진만 고쳐 씁니다.
+const renumberStmt = (env, albumId) => env.DB.prepare(
+  `UPDATE images SET pos = t.rn FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY pos, created) AS rn FROM images WHERE album_id = ?) AS t
+   WHERE images.id = t.id AND images.pos IS NOT t.rn`
+).bind(albumId);
 const publicLink = (origin, album, i, img) => `${origin}/${encodeURIComponent(safeTitle(album.title))}_${i + 1}.${img.ext}`;
 
 /* ---------- router ---------- */
@@ -298,6 +303,7 @@ async function api(req, env, url) {
     await env.STORE.delete(imgKey(img));
     await env.DB.batch([
       env.DB.prepare(`DELETE FROM images WHERE id = ?`).bind(img.id),
+      renumberStmt(env, img.album_id),
       env.DB.prepare(`UPDATE albums SET updated = ? WHERE id = ?`).bind(now(), img.album_id),
     ]);
     return json({ ok: true });
@@ -391,15 +397,16 @@ async function upload(req, env, user, albumId) {
   const id = rid(16);
   const skey = `img/${album.id}/${id}`;
   await env.STORE.put(skey, await file.arrayBuffer(), { httpMetadata: { contentType: file.type } });
-  const max = await env.DB.prepare(`SELECT COALESCE(MAX(pos),0) AS m FROM images WHERE album_id = ?`).bind(album.id).first();
   const w = parseInt(form.get("w"), 10) || 0, h = parseInt(form.get("h"), 10) || 0;
   const origName = String(form.get("origName") || file.name || "").slice(0, 200);
   const origSize = parseInt(form.get("origSize"), 10) || file.size;
   // 올릴 때 고른 화질. 한 번 정해지면 바뀌지 않는다(사진을 다시 압축하는 기능이 없음). high=고화질, lossless=무손실, orig=원본 그대로
   const q = String(form.get("quality") || ""), quality = ["high", "lossless", "orig"].includes(q) ? q : null;
   await env.DB.batch([
-    env.DB.prepare(`INSERT INTO images (id, album_id, user_id, pos, ext, mime, size, w, h, orig_name, orig_size, created, quality, skey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, album.id, user.id, Number(max.m) + 1, ext, file.type, file.size, w, h, origName, origSize, now(), quality, skey),
+    // 새 번호(마지막+1)를 같은 문장 안에서 정해, 동시에 올려도 번호가 겹치지 않습니다.
+    env.DB.prepare(`INSERT INTO images (id, album_id, user_id, pos, ext, mime, size, w, h, orig_name, orig_size, created, quality, skey)
+      SELECT ?, ?, ?, COALESCE(MAX(pos),0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM images WHERE album_id = ?`)
+      .bind(id, album.id, user.id, ext, file.type, file.size, w, h, origName, origSize, now(), quality, skey, album.id),
     env.DB.prepare(`UPDATE albums SET updated = ? WHERE id = ?`).bind(now(), album.id),
   ]);
   return json({ image: { id, ext, size: file.size, w, h, orig_name: origName, orig_size: origSize, quality } }, 201);
@@ -425,7 +432,8 @@ async function serveByName(req, env, path) {
   const album = await env.DB.prepare(`SELECT id, title, hidden FROM albums WHERE slug = ?`).bind(base.toLowerCase()).first();
   if (!album || album.hidden) return notFound();
   const n = parseInt(m[2], 10); if (n < 1) return notFound();
-  const img = await env.DB.prepare(`SELECT id, ext, mime, skey FROM images WHERE album_id = ? ORDER BY pos, created LIMIT 1 OFFSET ?`).bind(album.id, n - 1).first();
+  // pos는 앨범마다 1, 2, 3… 빈칸 없이 유지되므로 n번째 사진을 인덱스로 바로 찾습니다.
+  const img = await env.DB.prepare(`SELECT id, ext, mime, skey FROM images WHERE album_id = ? AND pos = ?`).bind(album.id, n).first();
   if (!img || img.ext !== m[3].toLowerCase()) return notFound();
   const obj = await env.STORE.get(imgKey(img)); if (!obj) return notFound();
   // 순서를 바꾸면 같은 주소가 다른 사진을 가리키므로 캐시는 짧게 둡니다.
